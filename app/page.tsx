@@ -492,7 +492,7 @@ const comparePajussaraDocuments = (
       .map(({ document }) => document),
   };
 };
-const scanPartnerIds = new Set(["trd", "argius", "dy"]);
+const scanPartnerIds = new Set(["argius", "dy"]);
 const scanKey = (value?: string) =>
   String(value ?? "")
     .normalize("NFD")
