@@ -593,3 +593,12 @@ A aba Capas reaproveita o índice de documentos já construído e mantém o índ
 
 - A TRD passou a incluir por padrão os documentos elegíveis do período sem exigir bipagem. O filtro por bipagem continua disponível como opção. A prévia e o Excel usam a mesma seleção, com os filtros de período e de documentos já faturados.
 - Próxima etapa: comparar a prévia e o Excel com o relatório completo da mesma quinzena e conferir os totais por CNPJ do redespacho.
+
+## Arquivamento operacional, Embarque e endereços
+
+- A rotina em `/api/retention` usa uma janela móvel de dois meses de calendário no horário de São Paulo. `vercel.json` agenda a execução diária para 03h UTC. A execução requer `CRON_SECRET` na produção. Consulte a [documentação da Vercel](https://vercel.com/docs/schedules/cron-jobs).
+- O arquivamento tira da carga normal as linhas antigas concluídas do relatório geral, romaneios, situações encerradas, capas e cópias completas dos romaneios manuais correspondentes. Os controles de numeração, de bipagem repetida e o cadastro de motoristas conservam somente os dados necessários para funcionar. Mantém na operação os dias de motorista com romaneios abertos ou retidos, documentos ligados a romaneios ativos, entregas recentes, registros sem data confiável e documentos Maex que podem participar do adicional. Os cadastros e chaves do histórico de faturamento e bipagem seguem disponíveis para evitar repetição de cobranças.
+- A cópia arquivada e a retirada da operação são confirmadas em uma única transação com verificação de versões. Se alguém gravar durante a preparação, a rotina tenta novamente e preserva a gravação feita pela equipe. O painel Importar permite consultar e baixar os lotes arquivados separadamente do backup da base ativa. Cada JSON histórico é um lote incremental com os dados retirados naquela execução.
+- O Embarque passou a aceitar documentos sem baixa. Essa leitura inclui a nota no Embarque sem liberar a nota no fechamento ou baixar um retido. Capas e Coleta mantêm a validação anterior.
+- A Ticagem, o Romaneio completo, o histórico de Retidos e o Romaneio manual exibem o endereço e o CEP disponíveis na base. A reimpressão de romaneio manual pode complementar o endereço salvo com o relatório atual quando houver vínculo seguro pela chave do CT-e ou pelo MD-e.
+- Próximas etapas: simular o corte com uma cópia atual da produção (`?preview=1` com autorização da rotina), confirmar as contagens e avaliar pendências da Maex e os controles das Capas. Após ativar, conferir o primeiro lote no painel e medir o tempo de entrada.

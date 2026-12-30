@@ -24,6 +24,8 @@ export type RetainedHistoryExportRow = {
   invoice: string;
   sender: string;
   recipient: string;
+  destinationAddress?: string;
+  destinationPostalCode?: string;
   city: string;
 };
 
@@ -110,10 +112,11 @@ export function exportRetainedHistoryXlsx(rows: RetainedHistoryExportRow[]) {
       "NF": row.invoice,
       "Remetente": row.sender,
       "Destinatário": row.recipient,
+      "Endereço": [row.destinationAddress, row.destinationPostalCode && `CEP ${row.destinationPostalCode}`].filter(Boolean).join(" · "),
       "Cidade": row.city,
     }));
   const sheet = XLSX.utils.json_to_sheet(output);
-  sheet["!cols"] = [19, 23, 18, 20, 16, 30, 18, 12, 20, 20, 18, 30, 30, 22].map((wch) => ({ wch }));
+  sheet["!cols"] = [19, 23, 18, 20, 16, 30, 18, 12, 20, 20, 18, 30, 30, 44, 22].map((wch) => ({ wch }));
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, sheet, "Histórico de retidos");
   XLSX.writeFile(workbook, `Relatório de Retidos - ${new Date().toLocaleDateString("pt-BR").replaceAll("/", "-")}.xlsx`, { compression: true });
@@ -274,6 +277,7 @@ export type CoverDocumentExport = {
 
 export type CoverExport = {
   id: string;
+  archived?: true;
   sequenceNumber?: number;
   partnerId?: string;
   partnerName: string;

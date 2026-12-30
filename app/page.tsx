@@ -17,12 +17,15 @@ import {
   getCloudStateVersion,
   getCloudStateVersions,
   isHostedSite,
+  listHistoryArchives,
   loadCloudStateRecord,
   mergeConcurrentValue,
   rememberConfirmedItemState,
+  readHistoryArchive,
   saveCloudState,
   saveCloudStateReconciled,
   type CloudStateKey,
+  type HistoryArchiveRun,
 } from "./cloud-storage";
 import {
   type ImportedRomaneioRow,
@@ -194,6 +197,8 @@ type RomaneioDocumentStatusRecord = {
   routes: string[];
   sender: string;
   recipient: string;
+  destinationAddress?: string;
+  destinationPostalCode?: string;
   city: string;
   mde: string;
   cte: string;
@@ -218,6 +223,8 @@ type RetainedHistoryEvent = {
   romaneios: string[];
   sender: string;
   recipient: string;
+  destinationAddress?: string;
+  destinationPostalCode?: string;
   city: string;
 };
 type RetainedReleaseConfirmation = {
@@ -261,6 +268,7 @@ type ManualRomaneioDocument = {
 };
 type ManualRomaneio = {
   id: string;
+  archived?: true;
   number: string;
   createdAt: string;
   createdBy: string;
@@ -291,6 +299,8 @@ type RomaneioDailyDocument = {
   sourceStatus: string;
   sender: string;
   recipient: string;
+  destinationAddress?: string;
+  destinationPostalCode?: string;
   city: string;
   mde: string;
   cte: string;
@@ -743,6 +753,28 @@ const scanLookupTokens = (raw: string) => {
   if (invoice) tokens.add(`invoice:${invoice}`);
   return tokens;
 };
+function resolveManualDestination(
+  document: Pick<ManualRomaneioDocument, "mde" | "cteKey" | "destinationAddress" | "destinationPostalCode">,
+  index: Map<string, Entry[]>,
+) {
+  if (document.destinationAddress && document.destinationPostalCode) return {
+    destinationAddress: document.destinationAddress,
+    destinationPostalCode: document.destinationPostalCode,
+  };
+  const accessKey = scanKey(document.cteKey);
+  const mde = operationalIdentifier(document.mde);
+  const byKey = accessKey.length === 44 ? index.get(`exact:${accessKey}`) || [] : [];
+  const byMde = mde ? index.get(`id:${mde}`) || [] : [];
+  const candidates = [...byKey, ...byMde].filter((entry) => {
+    const candidateKey = scanKey(entry.cteKey);
+    if (accessKey.length === 44 && candidateKey.length === 44) return accessKey === candidateKey;
+    return mde && operationalIdentifier(entry.mde) === mde;
+  });
+  return {
+    destinationAddress: document.destinationAddress || candidates.find((entry) => entry.destinationAddress)?.destinationAddress,
+    destinationPostalCode: document.destinationPostalCode || candidates.find((entry) => entry.destinationPostalCode)?.destinationPostalCode,
+  };
+}
 const entryMatchesGlobalDocumentScan = (
   entry: {
     mde?: string;
@@ -1051,6 +1083,8 @@ const formatRomaneioDay = (value: string) => {
   const match = value.match(/^(\d{4})-(\d{2})-(\d{2})/);
   return match ? `${match[3]}/${match[2]}/${match[1]}` : value;
 };
+const formatRomaneioDestination = (document?: { destinationAddress?: string; destinationPostalCode?: string }) =>
+  [document?.destinationAddress, document?.destinationPostalCode && `CEP ${document.destinationPostalCode}`].filter(Boolean).join(" · ");
 const parseMoney = (value: string) => {
   const raw = value.replace(/R\$/gi, "").replace(/\s/g, "");
   const normalizedValue = raw.includes(",")
@@ -1466,6 +1500,63 @@ async function initializeCloudState(stateKey: CloudStateKey, value: unknown) {
     if (!version) throw error;
     return version;
   }
+}
+
+function HistoryArchiveControl() {
+  const [runs, setRuns] = useState<HistoryArchiveRun[] | null>(null);
+  const [day, setDay] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function loadRuns() {
+    setBusy(true);
+    setError("");
+    try {
+      const available = await listHistoryArchives();
+      setRuns(available);
+      setDay(available[0]?.day || "");
+    } catch {
+      setError("Não foi possível consultar o histórico. Tente novamente.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function downloadRun() {
+    const run = runs?.find((item) => item.day === day);
+    if (!run) return;
+    setBusy(true);
+    setError("");
+    try {
+      const data = await readHistoryArchive(run);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `Histórico GMOBS - ${run.day}.json`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    } catch {
+      setError("Não foi possível baixar o arquivo. Tente novamente.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="history-archive-control">
+      {runs === null && <button type="button" onClick={loadRuns} disabled={busy}>Consultar arquivos históricos</button>}
+      {runs?.length === 0 && <p role="status">Nenhum arquivo histórico disponível.</p>}
+      {!!runs?.length && <>
+        <label>Dia do arquivamento
+          <select value={day} onChange={(event) => setDay(event.target.value)} disabled={busy}>
+            {runs.map((run) => <option key={run.day} value={run.day}>{formatRomaneioDay(run.day)}</option>)}
+          </select>
+        </label>
+        <button type="button" onClick={downloadRun} disabled={busy}>{busy ? "Baixando…" : "Baixar arquivo histórico"}</button>
+      </>}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
 }
 
 export default function Home() {
@@ -3144,6 +3235,8 @@ export default function Home() {
           sourceStatus: linked?.sourceStatus || linked?.status || "",
           sender: linked?.sender || "",
           recipient: linked?.recipient || "",
+          destinationAddress: linked?.destinationAddress || linkedEntries.find((entry) => entry.destinationAddress)?.destinationAddress,
+          destinationPostalCode: linked?.destinationPostalCode || linkedEntries.find((entry) => entry.destinationPostalCode)?.destinationPostalCode,
           city: linked?.city || row.route || "",
           mde: linked?.mde || "",
           cte: linked?.cte || "",
@@ -3968,6 +4061,7 @@ export default function Home() {
       if (coverSection !== "report") return [];
       const search = scanKey(coverReportSearch);
       return covers.filter((cover) => {
+      if (cover.archived) return false;
       const day = cover.createdAt.slice(0, 10);
       const dateMatches = (!coverReportFrom || day >= coverReportFrom) && (!coverReportTo || day <= coverReportTo);
       if (!dateMatches || !search) return dateMatches;
@@ -4877,6 +4971,8 @@ export default function Home() {
               .filter(Boolean),
             sender: document.sender,
             recipient: document.recipient,
+            destinationAddress: document.destinationAddress,
+            destinationPostalCode: document.destinationPostalCode,
             city: document.city,
             mde: document.mde,
             cte: document.cte,
@@ -4908,6 +5004,8 @@ export default function Home() {
         romaneios: [...group.romaneios],
         sender: document.sender,
         recipient: document.recipient,
+        destinationAddress: document.destinationAddress,
+        destinationPostalCode: document.destinationPostalCode,
         city: document.city,
       }];
     });
@@ -5008,6 +5106,8 @@ export default function Home() {
         romaneios: [...record.romaneios],
         sender: record.sender,
         recipient: record.recipient,
+        destinationAddress: record.destinationAddress,
+        destinationPostalCode: record.destinationPostalCode,
         city: record.city,
       })),
     ]);
@@ -5046,17 +5146,6 @@ export default function Home() {
       return;
     }
     const entry = candidates[0];
-    const accessKey = scanKey(entry.cteKey);
-    const mde = operationalIdentifier(entry.mde);
-    const matchesByKey = accessKey.length === 44
-      ? manualRomaneioScanIndex.get(`exact:${accessKey}`) || []
-      : [];
-    const sameDocument = [...matchesByKey, ...matches].filter((candidate) => {
-      const candidateKey = scanKey(candidate.cteKey);
-      if (accessKey.length === 44 && candidateKey.length === 44)
-        return accessKey === candidateKey;
-      return mde && operationalIdentifier(candidate.mde) === mde;
-    });
     const key = operationalIdentifier(entry.mde) || scanKey(entry.cteKey) || operationalIdentifier(entry.cte) || `${normalizeInvoiceKey(entry.invoice)}|${normalized(entry.sender)}|${normalized(entry.recipient)}`;
     if (manualRomaneioDraft.some((item) => item.key === key)) {
       setMessageIsError(true);
@@ -5066,8 +5155,7 @@ export default function Home() {
     setManualRomaneioDraft((current) => [{
       key, mde: entry.mde, cte: entry.cte, cteKey: entry.cteKey, invoice: entry.invoice,
       sender: entry.sender, recipient: entry.recipient, city: entry.city,
-      destinationAddress: entry.destinationAddress || sameDocument.find((item) => item.destinationAddress)?.destinationAddress,
-      destinationPostalCode: entry.destinationPostalCode || sameDocument.find((item) => item.destinationPostalCode)?.destinationPostalCode,
+      ...resolveManualDestination(entry, manualRomaneioScanIndex),
       freight: entry.reportedTotal ?? entry.freight ?? 0, weight: entry.weight || 0,
       volumes: entry.volumes ?? 0,
     }, ...current]);
@@ -5214,6 +5302,8 @@ export default function Home() {
         routes: route ? route.split(" · ") : [],
         sender: document.sender,
         recipient: document.recipient,
+        destinationAddress: document.destinationAddress,
+        destinationPostalCode: document.destinationPostalCode,
         city: document.city,
         mde: document.mde,
         cte: document.cte,
@@ -5358,10 +5448,16 @@ export default function Home() {
         recipient: record.recipient,
         city: record.city,
       }));
-    await (await loadExcelModule()).exportRetainedHistoryXlsx([
-      ...retainedHistory,
-      ...currentRetained,
-    ]);
+    await (await loadExcelModule()).exportRetainedHistoryXlsx(
+      [...retainedHistory, ...currentRetained].map((event) => {
+        const document = currentRomaneioDocumentsByStatusKey.get(event.documentKey);
+        return {
+          ...event,
+          destinationAddress: document?.destinationAddress || event.destinationAddress,
+          destinationPostalCode: document?.destinationPostalCode || event.destinationPostalCode,
+        };
+      }),
+    );
   }
 
   const isMaexAdditional = (entry: Entry) => {
@@ -6458,11 +6554,12 @@ export default function Home() {
       if (["et", "entregue"].includes(code) || description === "entregue") return "et" as const;
       return "blocked" as const;
     };
-    const eligibleReportCandidates = currentReportCandidates.filter(
+    const shipment = coverSection === "shipment";
+    const allowedCandidates = shipment ? (currentReportCandidates.length ? currentReportCandidates : candidates.map(asRomaneioReferenceEntry)) : currentReportCandidates.filter(
       (entry) => coverStatusKind(entry) !== "blocked",
     );
-    const candidateMinutas = [...new Set(eligibleReportCandidates.map((entry) => operationalIdentifier(entry.mde)).filter(Boolean))];
-    const hasSeparateEvent = eligibleReportCandidates.some((entry) =>
+    const candidateMinutas = [...new Set(allowedCandidates.map((entry) => operationalIdentifier(entry.mde)).filter(Boolean))];
+    const hasSeparateEvent = !shipment && allowedCandidates.some((entry) =>
       ["re", "cf"].includes(coverStatusKind(entry)),
     );
     if (candidateMinutas.length > 1 && !hasSeparateEvent) {
@@ -6472,7 +6569,7 @@ export default function Home() {
       playRomaneioAttentionSound();
       return;
     }
-    const latestReportMatch = eligibleReportCandidates
+    const latestReportMatch = allowedCandidates
       .reduce<RomaneioReferenceEntry | undefined>((latest, entry) => {
         if (!latest) return entry;
         const priority = { blocked: 0, et: 1, re: 2, cf: 2 };
@@ -6525,8 +6622,10 @@ export default function Home() {
     };
     coverDraftsRef.current = nextDrafts;
     setCoverDrafts(nextDrafts);
+    const qualifiesForClosing = !shipment || coverStatusKind(latestReportMatch) !== "blocked";
+    const closingScanCandidates = qualifiesForClosing ? candidates : [];
     const retainedMatches = new Map<string, RomaneioDocumentStatusRecord>();
-    candidates.forEach((entry) => {
+    closingScanCandidates.forEach((entry) => {
       entryOperationalIdentifiers(entry).forEach((identifier) => {
         const retained = retainedRomaneioByIdentifier.get(identifier);
         if (retained) retainedMatches.set(retained.key, retained);
@@ -6534,9 +6633,9 @@ export default function Home() {
     });
     if (retainedMatches.size)
       releaseRetainedRecords(Array.from(retainedMatches.values()), "covers");
-    setScannedCtes((current) => {
+    if (closingScanCandidates.length) setScannedCtes((current) => {
       const next = { ...current };
-      candidates.forEach((entry) => {
+      closingScanCandidates.forEach((entry) => {
         const scan = scanKey(entry.cte) || scanKey(entry.cteKey);
         if (!scan) return;
         next[entry.partnerId] = {
@@ -6548,7 +6647,7 @@ export default function Home() {
     });
     if (coverScanInputRef.current) coverScanInputRef.current.value = "";
     setMessageIsError(false);
-    setMessage(`${additions.length} registro(s) incluído(s) na capa e disponibilizado(s) para o fechamento por bipagem.${retainedMatches.size ? ` ${retainedMatches.size} retido(s) também recebeu/receberam baixa.` : ""}`);
+    setMessage(`${additions.length} registro(s) incluído(s) ${shipment ? "no embarque" : "na capa"}.${qualifiesForClosing ? " Bipagem registrada para o fechamento." : ""}${retainedMatches.size ? ` ${retainedMatches.size} retido(s) também recebeu/receberam baixa.` : ""}`);
     playRomaneioSuccessSound();
   }
 
@@ -7848,9 +7947,10 @@ export default function Home() {
                 <small>BACKUP E TROCA DE COMPUTADOR</small>
                 <h3>Leve todos os dados com segurança</h3>
                 <p>
-                  O backup inclui relatório, romaneios, bipagens, TDE,
+                  O backup da base ativa inclui relatório, romaneios, bipagens, TDE,
                   remetentes da Maex e documentos já enviados ao faturamento.
                 </p>
+                {cloudHosted && <HistoryArchiveControl />}
               </div>
               <input
                 ref={backupInputRef}
@@ -8333,7 +8433,7 @@ export default function Home() {
                                             <small>{document.document}{document.cte ? ` · CT-e ${document.cte}` : ""}{document.invoice ? ` · NF ${document.invoice}` : ""}{document.sourceStatus ? ` · Origem ${document.sourceStatus}` : ""}</small>
                                           </span>
                                           <span><strong>{document.sender || "Aguardando relatório"}</strong></span>
-                                          <span><strong>{document.recipient || "Aguardando relatório"}</strong><small>{document.city || "Cidade não localizada"}</small></span>
+                          <span><strong>{document.recipient || "Aguardando relatório"}</strong><small>{document.city || "Cidade não localizada"}</small>{formatRomaneioDestination(document) && <small className="romaneio-destination-line">{formatRomaneioDestination(document)}</small>}</span>
                                           <span className="document-values"><strong>{document.grossFreight ? money(document.grossFreight) : "Sem frete"}</strong><small>{document.grossFreight ? `${money(document.production)} após -13%` : "PROCV pendente"}</small></span>
                                           <span className="document-situation">
                                             <select value={draft.situation} onChange={(event) => requestRomaneioSituation(group.key, document, event.target.value as RomaneioSituation | "")}>
@@ -8533,7 +8633,7 @@ export default function Home() {
                           <input type="checkbox" checked={Boolean(retainedResolutionDrafts[record.key])} onChange={(event) => setRetainedResolutionDrafts((current) => ({...current, [record.key]: event.target.checked}))} />
                           <span className="document-id"><strong>{record.referenceType} {record.referenceNumber}</strong><small>NF {invoice} · CT-e {cte}</small>{record.situation === "retained-missing-volume" && <small className="retained-volume-note">Falta de volume · não atribuída ao motorista</small>}</span>
                           <span><strong>{record.driver}</strong><small>{record.romaneios.join(" · ")} · <time>{formatRomaneioDay(record.day)}</time></small></span>
-                          <span className="retained-address"><strong>{sender}</strong><small>{recipient} · <em>{city}</em></small></span>
+                          <span className="retained-address"><strong>{sender}</strong><small>{recipient} · <em>{city}</em></small>{(formatRomaneioDestination(currentDocument) || formatRomaneioDestination(record)) && <small className="romaneio-destination-line">{formatRomaneioDestination(currentDocument) || formatRomaneioDestination(record)}</small>}</span>
                           <span className="retained-carrier"><small>PARCEIRA</small><strong>{carriers}</strong></span>
                           <b>{retainedResolutionDrafts[record.key] ? "Baixar como entregue" : romaneioSituationLabel[record.situation]}</b>
                         </label>
@@ -8587,6 +8687,7 @@ export default function Home() {
                         <span>
                           <strong>{document.mde ? `MD-e ${document.mde}` : document.cte ? `CT-e ${document.cte}` : `NF ${document.invoice}`}</strong>
                           <small>{document.invoice ? `NF ${document.invoice} · ` : ""}{document.sender || "Sem remetente"} → {document.recipient || "Sem destinatário"}</small>
+                          {formatRomaneioDestination(document) && <small className="romaneio-destination-line">{formatRomaneioDestination(document)}</small>}
                         </span>
                         <button type="button" onClick={() => setManualRomaneioDraft((current) => current.filter((item) => item.key !== document.key))}>Remover</button>
                       </article>
@@ -8597,13 +8698,19 @@ export default function Home() {
                 </fieldset>
                 <section className="manual-romaneio-history">
                   <div><small>ROMANEIOS GRAVADOS</small><h3>Histórico manual</h3></div>
-                  {manualRomaneios.length ? manualRomaneios.map((romaneio) => {
+                  {manualRomaneios.some((romaneio) => !romaneio.archived) ? manualRomaneios.filter((romaneio) => !romaneio.archived).map((romaneio) => {
                     const pending = pendingManualPrintIds.has(romaneio.id);
                     return (
                       <article key={romaneio.id}>
                         <span><strong>{romaneio.number} · {romaneio.completed === false ? "Em aberto" : "Baixado"}</strong><small>{new Date(romaneio.createdAt).toLocaleString("pt-BR")} · {romaneio.createdBy}</small></span>
                         <span><strong>{romaneio.driver}</strong><small>{romaneio.plate || "Sem placa"} · {romaneio.documents.length} documento(s)</small></span>
-                        <button type="button" disabled={pending} onClick={() => printManualRomaneio(romaneio)}>{pending ? "Aguardando gravação" : "Imprimir"}</button>
+                        <button type="button" disabled={pending} onClick={() => printManualRomaneio({
+                          ...romaneio,
+                          documents: romaneio.documents.map((document) => ({
+                            ...document,
+                            ...resolveManualDestination(document, manualRomaneioScanIndex),
+                          })),
+                        })}>{pending ? "Aguardando gravação" : "Imprimir"}</button>
                       </article>
                     );
                   }) : <p>Nenhum romaneio manual gravado.</p>}
@@ -8762,7 +8869,7 @@ export default function Home() {
                                       <small>{document.document}{document.cte ? ` · CT-e ${document.cte}` : ""}{document.invoice ? <> · <mark>NF {document.invoice}</mark></> : ""}</small>
                                     </span>
                                     <span><strong>{document.sender || saved?.sender || "Aguardando relatório geral"}</strong></span>
-                                    <span><strong>{document.recipient || saved?.recipient || "Aguardando relatório geral"}</strong><small>{city || saved?.city || "Sem cidade"}</small></span>
+                                    <span><strong>{document.recipient || saved?.recipient || "Aguardando relatório geral"}</strong><small>{city || saved?.city || "Sem cidade"}</small>{(formatRomaneioDestination(document) || formatRomaneioDestination(saved)) && <small className="romaneio-destination-line">{formatRomaneioDestination(document) || formatRomaneioDestination(saved)}</small>}</span>
                                     <span className="document-values"><strong>{document.grossFreight ? money(document.grossFreight) : "Sem frete individual"}</strong><small>{document.grossFreight ? `${money(document.production)} após -13%` : "Usa frete total quando gravado"}</small></span>
                                     <span className="document-saved-status">
                                       <b className={saved ? `status-closed status-${saved.situation}` : "status-open"}>

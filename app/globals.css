@@ -478,7 +478,9 @@ button {
   flex: 0 0 auto;
   gap: 9px;
 }
-.cloud-backup-actions button {
+.cloud-backup-actions button,
+.history-archive-control button,
+.history-archive-control select {
   border: 1px solid #cdd7d1;
   border-radius: 10px;
   padding: 11px 14px;
@@ -2414,6 +2416,26 @@ button {
 .manual-romaneio-documents article > b { display: grid; place-items: center; min-width: 30px; height: 30px; border-radius: 9px; background: #176f48; color: #fff; }
 .manual-romaneio-documents span, .manual-romaneio-history span { min-width: 0; flex: 1; display: grid; gap: 3px; }
 .manual-romaneio-documents small, .manual-romaneio-history small { color: #708078; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.daily-document-row .romaneio-destination-line,
+.retained-driver-documents .retained-address .romaneio-destination-line,
+.manual-romaneio-documents .romaneio-destination-line {
+  color: #52615a;
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.history-archive-control {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.history-archive-control label {
+  display: grid;
+  gap: 0.25rem;
+}
 .manual-romaneio-documents button, .manual-romaneio-history button { border: 0; border-radius: 9px; padding: 8px 11px; font-weight: 800; }
 .manual-romaneio-documents button { color: #a13d3d; background: #f9ecec; }
 .manual-romaneio-history button { color: #176f48; background: #e5f2eb; }

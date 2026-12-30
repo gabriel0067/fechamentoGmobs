@@ -11,6 +11,12 @@ export type CloudStateKey =
   | "romaneio-ops";
 export type CloudStateRecord<T> = { value: T; version: string };
 export type CloudSaveResult<T> = { value: T; version: string; reconciled: boolean };
+export type HistoryArchiveRun = {
+  day: string;
+  cutoff: string;
+  parts: number;
+  counts: { entries: number; referenceEntries: number; romaneios: number; statuses: number; covers?: number; manual?: number };
+};
 
 type CloudEncoding = "gzip-base64" | "json";
 
@@ -170,6 +176,48 @@ function cloudError(response: Response) {
   if (response.status === 401)
     return new CloudSessionExpiredError("Entre no site para acessar os dados salvos no banco.");
   return new Error("O banco não respondeu. Tente novamente antes de continuar.");
+}
+
+export async function listHistoryArchives() {
+  const response = await fetchCloud("/api/retention?history=1", { cache: "no-store" });
+  if (!response.ok) throw cloudError(response);
+  return (await response.json() as { runs: HistoryArchiveRun[] }).runs;
+}
+
+export async function readHistoryArchive(run: HistoryArchiveRun) {
+  const read = async (index: number, collection?: string) => {
+    const query = new URLSearchParams({ history: "1", day: run.day, index: String(index) });
+    if (collection) query.set("collection", collection);
+    const response = await fetchCloud(`/api/retention?${query}`, { cache: "no-store" });
+    if (!response.ok) throw cloudError(response);
+    return response;
+  };
+  const parts: string[] = [];
+  for (let start = 0; start < run.parts; start += 4)
+    parts.push(...await Promise.all(Array.from({ length: Math.min(4, run.parts - start) }, async (_, index) =>
+      (await read(start + index)).text(),
+    )));
+  const data = await decodeState<Record<string, unknown>>("gzip-base64", parts.join(""));
+  const documentStatuses: unknown[] = [];
+  for (let index = 0; index < Math.ceil(run.counts.statuses / 500); index++) {
+    const batch = await (await read(index, "statuses")).json() as unknown[];
+    documentStatuses.push(...batch);
+  }
+  if (documentStatuses.length !== run.counts.statuses) throw new Error("O arquivo histórico está incompleto.");
+  const readDocuments = async (collection: string, count: number) => {
+    const documents: unknown[] = [];
+    for (let index = 0; index < Math.ceil(count / 20); index++) {
+      const batch = await (await read(index, collection)).json() as unknown[];
+      documents.push(...batch);
+    }
+    if (documents.length !== count) throw new Error("O arquivo histórico está incompleto.");
+    return documents;
+  };
+  const [covers, manualRomaneios] = await Promise.all([
+    readDocuments("covers", run.counts.covers || 0),
+    readDocuments("manual", run.counts.manual || 0),
+  ]);
+  return { product: "Arquivo histórico Fechamentos GMOBS", version: 1, archivedOn: run.day, cutoff: run.cutoff, ...data, documentStatuses, covers, manualRomaneios };
 }
 
 export class CloudSessionExpiredError extends Error {}
