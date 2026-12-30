@@ -57,6 +57,26 @@ export function planArchive(
   statuses: StoredRomaneioStatus[],
   cutoff: string,
 ) {
+  const routing = planRomaneioArchive(romaneios, statuses, cutoff);
+  const entries = split(closing.entries, routing.isOldClosing);
+  const references = split(closing.referenceEntries, routing.isOldClosing);
+  return {
+    closing: { ...closing, entries: entries.active, referenceEntries: references.active },
+    romaneios: routing.romaneios,
+    archived: {
+      entries: entries.archived,
+      referenceEntries: references.archived,
+      romaneios: routing.archivedRomaneios,
+    },
+    archivedStatusKeys: routing.archivedStatusKeys,
+  };
+}
+
+export function planRomaneioArchive(
+  romaneios: RomaneioArchiveData,
+  statuses: StoredRomaneioStatus[],
+  cutoff: string,
+) {
   const statusesByTrip = new Map<string, Map<string, StoredRomaneioStatus[]>>();
   for (const status of statuses) {
     const payload = status.payload;
@@ -132,16 +152,10 @@ export function planArchive(
       !linkedCtes.some((cte) => activeDocuments.has(`C-${cte}`)) &&
       !activeDocuments.has(`NF-${documentNumber(entry.invoice)}`);
   };
-  const entries = split(closing.entries, isOldClosing);
-  const references = split(closing.referenceEntries, isOldClosing);
   return {
-    closing: { ...closing, entries: entries.active, referenceEntries: references.active },
     romaneios: { ...romaneios, entries: romaneioPartition.active },
-    archived: {
-      entries: entries.archived,
-      referenceEntries: references.archived,
-      romaneios: romaneioPartition.archived,
-    },
+    archivedRomaneios: romaneioPartition.archived,
     archivedStatusKeys,
+    isOldClosing,
   };
 }

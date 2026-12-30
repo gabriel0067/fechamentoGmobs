@@ -1,10 +1,11 @@
 import { gzipSync, gunzipSync } from "node:zlib";
 import { neon } from "@neondatabase/serverless";
 import { authenticatedUsername } from "../../auth";
-import { archiveWindow, planArchive, type ClosingArchiveData, type RomaneioArchiveData, type StoredRomaneioStatus } from "../../archive-retention";
+import { partitionClosingSnapshot } from "../../archive-closing-stream";
+import { archiveWindow, planRomaneioArchive, type RomaneioArchiveData, type StoredRomaneioStatus } from "../../archive-retention";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 240;
 
 const OWNER = "shared:fechamentos-gmobs";
 const PART_SIZE = 700_000;
@@ -14,27 +15,30 @@ const PRIVATE = { "cache-control": "no-store" };
 type Database = ReturnType<typeof neon<false, false>>;
 type Snapshot = { version: string; encoding: string; size: number };
 
-async function readSnapshot<T>(sql: Database, key: string, snapshot: Snapshot) {
-  const parts: string[] = [];
-  for (let start = 0; start < snapshot.size; start += 4 * PART_SIZE) {
-    const count = Math.min(4, Math.ceil((snapshot.size - start) / PART_SIZE));
-    const batch = await Promise.all(Array.from({ length: count }, (_, index) => sql.query(
+class SnapshotChanged extends Error {}
+
+async function* readSnapshotParts(sql: Database, key: string, snapshot: Snapshot) {
+  for (let start = 0; start < snapshot.size; start += PART_SIZE) {
+    const rows = await sql.query(
       `SELECT substr(payload, $4, $5) AS part FROM cloud_state_records
        WHERE owner_id = $1 AND state_key = $2 AND version = $3`,
-      [OWNER, key, snapshot.version, start + index * PART_SIZE + 1, PART_SIZE],
-    )));
-    for (const rows of batch) {
-      if (!rows.length) return;
-      parts.push(String(rows[0].part));
-    }
+      [OWNER, key, snapshot.version, start + 1, PART_SIZE],
+    );
+    if (!rows.length) throw new SnapshotChanged();
+    yield String(rows[0].part);
   }
+}
+
+async function readSnapshot<T>(sql: Database, key: string, snapshot: Snapshot) {
+  const parts: string[] = [];
+  for await (const part of readSnapshotParts(sql, key, snapshot)) parts.push(part);
   const payload = parts.join("");
   if (snapshot.encoding === "gzip-base64") return JSON.parse(gunzipSync(Buffer.from(payload, "base64")).toString("utf8")) as T;
   if (snapshot.encoding === "json") return JSON.parse(payload) as T;
   throw new Error("Formato desconhecido para leitura histórica.");
 }
 
-async function readStatuses(sql: Database, version: string) {
+async function readStatuses(sql: Database, version: string, cutoff: string) {
   const statuses: StoredRomaneioStatus[] = [];
   let after = "";
   for (;;) {
@@ -48,8 +52,9 @@ async function readStatuses(sql: Database, version: string) {
        JOIN cloud_state_live_v3 state USING (owner_id, state_key)
        WHERE item.owner_id = $1 AND item.state_key = 'romaneio-ops' AND item.collection = 'documentStatuses'
          AND state.version = $2 AND state.status = 'ready' AND NOT item.payload_encoded AND item.item_key > $3
+         AND left(item.payload->>'day', 10) < $5
        ORDER BY item.item_key LIMIT $4`,
-      [OWNER, version, after, STATUS_PAGE_SIZE],
+      [OWNER, version, after, STATUS_PAGE_SIZE, cutoff],
     ) as StoredRomaneioStatus[];
     statuses.push(...rows);
     if (rows.length < STATUS_PAGE_SIZE) return statuses;
@@ -86,7 +91,11 @@ const compact = (value: unknown) => gzipSync(JSON.stringify(value)).toString("ba
 
 async function archiveOnce(sql: Database, today: string, cutoff: string, preview: boolean) {
   if (!preview) {
-    const [previous] = await sql.query("SELECT counts FROM gmobs_history_runs WHERE owner_id = $1 AND run_day = $2", [OWNER, today]);
+    const [previous] = await sql.query(`SELECT counts || jsonb_build_object(
+        'statuses', (SELECT count(*)::int FROM gmobs_history_status WHERE owner_id = $1 AND run_day = $2),
+        'covers', (SELECT count(*)::int FROM gmobs_history_covers WHERE owner_id = $1 AND run_day = $2),
+        'manual', (SELECT count(*)::int FROM gmobs_history_manual WHERE owner_id = $1 AND run_day = $2)) AS counts
+      FROM gmobs_history_runs WHERE owner_id = $1 AND run_day = $2`, [OWNER, today]);
     if (previous) return { alreadyArchived: true, counts: previous.counts };
   }
 
@@ -104,10 +113,9 @@ async function archiveOnce(sql: Database, today: string, cutoff: string, preview
   if (!closingSnapshot || !romaneioSnapshot || typeof opsVersion !== "string" || typeof coversVersion !== "string")
     return { skipped: true };
 
-  const [closing, romaneios, statuses, coverCount] = await Promise.all([
-    readSnapshot<ClosingArchiveData>(sql, "closing-data", closingSnapshot),
+  const [romaneios, statuses, coverCount] = await Promise.all([
     readSnapshot<RomaneioArchiveData>(sql, "romaneio-data", romaneioSnapshot),
-    readStatuses(sql, opsVersion),
+    readStatuses(sql, opsVersion, cutoff),
     sql.query(`SELECT count(*)::int AS count FROM cloud_state_live_items_v3
       WHERE owner_id = $1 AND state_key = 'closing-ops' AND collection = 'covers' AND NOT payload_encoded
         AND payload->>'archived' IS DISTINCT FROM 'true'
@@ -115,18 +123,23 @@ async function archiveOnce(sql: Database, today: string, cutoff: string, preview
         AND left(payload->>'createdAt', 10) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
         AND left(payload->>'createdAt', 10) < $2`, [OWNER, cutoff]),
   ]);
-  if (!closing || !romaneios) return;
-  if (!Array.isArray(closing.entries) || !Array.isArray(closing.referenceEntries) || !Array.isArray(romaneios.entries))
+  if (!Array.isArray(romaneios.entries) || !["gzip-base64", "json"].includes(closingSnapshot.encoding))
     throw new Error("Os conjuntos ativos não têm o formato necessário para arquivamento.");
 
-  const plan = planArchive(closing, romaneios, statuses, cutoff);
-  const archivedManualTrips = plan.archived.romaneios.filter((row) => row.sourceFile === "Romaneio manual").map((row) => ({
+  const plan = planRomaneioArchive(romaneios, statuses, cutoff);
+  const closing = await partitionClosingSnapshot(
+    readSnapshotParts(sql, "closing-data", closingSnapshot),
+    closingSnapshot.encoding === "gzip-base64",
+    plan.isOldClosing,
+    plan.archivedRomaneios,
+    preview,
+  );
+  const archivedManualTrips = plan.archivedRomaneios.filter((row) => row.sourceFile === "Romaneio manual").map((row) => ({
     number: row.romaneio, driver: row.driver, day: String(row.emissionDate).slice(0, 10),
   }));
   const counts = {
-    entries: plan.archived.entries.length,
-    referenceEntries: plan.archived.referenceEntries.length,
-    romaneios: plan.archived.romaneios.length,
+    ...closing.counts,
+    romaneios: plan.archivedRomaneios.length,
     statuses: plan.archivedStatusKeys.length,
     covers: Number(coverCount[0]?.count || 0),
   };
@@ -214,11 +227,15 @@ async function archiveOnce(sql: Database, today: string, cutoff: string, preview
      )
      SELECT EXISTS (SELECT 1 FROM archive) AS saved, (SELECT count(*)::int FROM copied_manual) AS manual`,
     [OWNER, today, cutoff, closingSnapshot.version, romaneioSnapshot.version,
-      opsVersion, compact(plan.archived), JSON.stringify(counts), version,
-      counts.entries + counts.referenceEntries ? compact(plan.closing) : null,
+      opsVersion, closing.historical, JSON.stringify(counts), version,
+      counts.entries + counts.referenceEntries ? closing.active : null,
       counts.romaneios ? compact(plan.romaneios) : null, plan.archivedStatusKeys, coversVersion, JSON.stringify(archivedManualTrips)],
   );
-  if (result.saved) return { counts: { ...counts, manual: result.manual } };
+  if (result.saved) {
+    const archived = { ...counts, manual: result.manual };
+    console.info("Histórico do GMOBS arquivado", { day: today, cutoff, counts: archived });
+    return { counts: archived };
+  }
 }
 
 async function readArchive(request: Request, sql: Database, params: URLSearchParams) {
@@ -281,8 +298,12 @@ export async function GET(request: Request) {
     const preview = params.get("preview") === "1";
     if (!preview) await ensureArchive(sql);
     for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await archiveOnce(sql, today, cutoff, preview);
-      if (result) return Response.json({ cutoff, ...result }, { headers: PRIVATE });
+      try {
+        const result = await archiveOnce(sql, today, cutoff, preview);
+        if (result) return Response.json({ cutoff, ...result }, { headers: PRIVATE });
+      } catch (error) {
+        if (!(error instanceof SnapshotChanged)) throw error;
+      }
     }
     return Response.json({ error: "Dados alterados durante a leitura. O arquivamento não foi aplicado." }, { status: 409, headers: PRIVATE });
   } catch (error) {

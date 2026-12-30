@@ -1,6 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { partitionClosingSnapshot } from "../app/archive-closing-stream.ts";
 import { archiveWindow, planArchive } from "../app/archive-retention.ts";
+
+test("particiona o fechamento comprimido em lotes, preservando todos os dados", async () => {
+  const active = { id: "recente", observation: 'Conferência com ç e "aspas"' };
+  const old = { id: "antigo", notes: [{ customer: "João", pieces: 4 }] };
+  const trip = { romaneio: "91" };
+  const closing = {
+    generalImportInfo: { date: "2026-05-23" },
+    entries: [active, old], flags: { names: ["a", "b"] }, referenceEntries: [old], overrides: {},
+  };
+  async function* parts() {
+    const data = gzipSync(JSON.stringify(closing)).toString("base64");
+    for (let index = 0; index < data.length; index += 12) yield data.slice(index, index + 12);
+  }
+  const decode = (value) => JSON.parse(gunzipSync(Buffer.from(value, "base64")));
+  const result = await partitionClosingSnapshot(parts(), true, (row) => row.id === old.id, [trip], false);
+  assert.deepEqual(result.counts, { entries: 1, referenceEntries: 1 });
+  assert.deepEqual(decode(result.active), { ...closing, entries: [active], referenceEntries: [] });
+  assert.deepEqual(decode(result.historical), { entries: [old], referenceEntries: [old], romaneios: [trip] });
+  const preview = await partitionClosingSnapshot(parts(), true, (row) => row.id === old.id, [trip], true);
+  assert.deepEqual(preview.counts, result.counts);
+  assert.equal(preview.active, undefined);
+  assert.equal(preview.historical, undefined);
+});
 
 test("a janela usa o dia de São Paulo e ajusta meses mais curtos", () => {
   assert.deepEqual(archiveWindow(new Date("2026-05-01T02:59:00Z")), {
